@@ -157,10 +157,14 @@ fn release_body(
         .lines()
         .filter_map(|line| {
             let line = line.trim_start();
-            line.strip_prefix("- [x] #")
-                .or_else(|| line.strip_prefix("- [X] #"))
+            let task = line
+                .strip_prefix("- [x] #")
+                .or_else(|| line.strip_prefix("- [X] #"))?;
+            let (id, _metadata) = task.split_once(" @")?;
+            id.parse::<u64>().ok()
         })
         .collect();
+    let mut displayed = HashSet::new();
     let mut body = String::new();
     let mut append_task = |candidate: &MergeCandidate, indent: &str| {
         // Preserve the previous ref preference among eligible PRs with the same head.
@@ -172,12 +176,11 @@ fn release_body(
         let Some((id, author)) = selected else {
             return false;
         };
+        if !displayed.insert(*id) {
+            return false;
+        }
         let task = format!("{id} @{author} `{}`", candidate.date);
-        let check = if checked.contains(task.as_str()) {
-            'x'
-        } else {
-            ' '
-        };
+        let check = if checked.contains(id) { 'x' } else { ' ' };
         body.push_str(&format!("{indent}- [{check}] #{task}\n"));
         true
     };
@@ -201,61 +204,66 @@ fn get_diff_pr(repo: &Path, base: &str, head: &str) -> io::Result<Vec<MergeCandi
 }
 
 fn merge_groups(repo: &Path, base: &str, head: &str) -> io::Result<Vec<MergeCandidate>> {
-    const FORMAT: &str = "--format=%H %P %cI";
+    const FORMAT: &str = "--format=%P%x09%cI";
     let first_parent_merges = git_output(
         repo,
         &[
             "log",
             "--first-parent",
             "--merges",
+            "--no-show-signature",
             FORMAT,
             &format!("{base}..{head}"),
             "--",
         ],
     )?;
-    first_parent_merges
-        .lines()
-        .map(|line| {
-            let (merge, first_parent, mut group) = parse_merge(line);
-            // The merge introduces commits reachable from it that were absent from its first parent.
-            let children = git_output(
-                repo,
-                &[
-                    "log",
-                    "--topo-order",
-                    "--merges",
-                    FORMAT,
-                    &format!("{first_parent}..{merge}"),
-                    "--not",
-                    base,
-                    "--",
-                ],
-            )?;
+    let mut groups = Vec::new();
+    for line in first_parent_merges.lines() {
+        let (mut parents, date) = merge_fields(line);
+        let mut excluded = vec![base, parents.next().expect("merge has a first parent")];
+        for side in parents {
+            // A shared commit introduced by an earlier parent belongs to that parent's group.
+            let mut args = vec![
+                "log",
+                "--topo-order",
+                "--merges",
+                "--no-show-signature",
+                FORMAT,
+                side,
+                "--not",
+            ];
+            args.extend(excluded.iter().copied());
+            args.push("--");
+            let children = git_output(repo, &args)?;
+            let mut group = merge_candidate(side, date);
             group.children = children
                 .lines()
-                .skip(1)
-                .map(|line| parse_merge(line).2)
+                .flat_map(|line| {
+                    let (parents, date) = merge_fields(line);
+                    parents.skip(1).map(move |side| merge_candidate(side, date))
+                })
                 .collect();
-            Ok(group)
-        })
-        .collect()
+            groups.push(group);
+            excluded.push(side);
+        }
+    }
+    Ok(groups)
 }
 
-fn parse_merge(line: &str) -> (&str, &str, MergeCandidate) {
-    let mut fields = line.split_whitespace();
-    let merge = fields.next().unwrap();
-    let first_parent = fields.next().unwrap();
-    let merged_head = fields.next().unwrap();
-    (
-        merge,
-        first_parent,
-        MergeCandidate {
-            hash: merged_head.to_owned(),
-            ids: vec![],
-            date: fields.next_back().unwrap().to_owned(),
-            children: vec![],
-        },
-    )
+fn merge_fields(line: &str) -> (std::str::SplitWhitespace<'_>, &str) {
+    let (parents, date) = line
+        .split_once('\t')
+        .expect("git log contains merge parents and date");
+    (parents.split_whitespace(), date)
+}
+
+fn merge_candidate(hash: &str, date: &str) -> MergeCandidate {
+    MergeCandidate {
+        hash: hash.to_owned(),
+        ids: Vec::new(),
+        date: date.to_owned(),
+        children: Vec::new(),
+    }
 }
 
 fn assign_pr_refs(

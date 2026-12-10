@@ -151,31 +151,21 @@ class CliTests(unittest.TestCase):
         self.env["GIT_SSH_COMMAND"] = shlex.quote(str(shim))
         self.git("init", "-q")
         self.git("init", "--bare", "-q", str(self.origin))
-        tree = self.git("write-tree")
-
-        def commit(day, *parents):
-            date = f"2025-01-{day:02}T12:00:00Z"
-            args = [item for parent in parents for item in ("-p", parent)]
-            return self.git(
-                "commit-tree", tree, *args, "-m", date,
-                env={"GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date},
-            )
-
-        self.base = commit(1)
-        first_feature = commit(2, self.base)
-        child = commit(3, self.base)
-        nested = commit(4, self.base, child)
-        first_merge = commit(5, self.base, first_feature)
-        self.head = commit(6, first_merge, nested)
-        remote_refs = {
+        self.tree = self.git("write-tree")
+        self.base = self.commit(1)
+        first_feature = self.commit(2, self.base)
+        self.child = self.commit(3, self.base)
+        nested = self.commit(4, self.base, self.child)
+        first_merge = self.commit(5, self.base, first_feature)
+        self.head = self.commit(6, first_merge, nested)
+        self.push_refs({
             "heads/base": self.base, "heads/head": self.head,
-            "pull/1/head": first_feature, "pull/2/head": child,
-            "pull/3/head": nested, "pull/4/head": child,
-        }
-        self.git("push", "-q", str(self.origin), *(f"{sha}:refs/{ref}" for ref, sha in remote_refs.items()))
+            "pull/1/head": first_feature, "pull/2/head": self.child,
+            "pull/3/head": nested, "pull/4/head": self.child,
+        })
         self.git("remote", "add", "origin", f"git@github.com:{OWNER}/{REPOSITORY}.git")
         self.tasks = {
-            number: f"- [ ] #{number} @user{number} `{self.git('show', '-s', '--format=%cI', sha)}`\n"
+            number: self.task(number, sha)
             for number, sha in [(1, first_merge), (2, nested), (3, self.head)]
         }
         self.api.requests.clear()
@@ -196,6 +186,25 @@ class CliTests(unittest.TestCase):
             cwd=self.work, env={**self.env, **(env or {})},
             capture_output=True, check=True, text=True, timeout=15,
         ).stdout.strip()
+
+    def commit(self, day, *parents):
+        date = f"2025-01-{day:02}T12:00:00Z"
+        args = [item for parent in parents for item in ("-p", parent)]
+        return self.git(
+            "commit-tree", self.tree, *args, "-m", date,
+            env={"GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date},
+        )
+
+    def push_refs(self, refs):
+        self.git("push", "-q", str(self.origin), *(f"+{sha}:refs/{ref}" for ref, sha in refs.items()))
+
+    def expose_pr(self, number, head):
+        self.push_refs({f"pull/{number}/head": head})
+        self.api.replies[("GET", f"{PULLS}/{number}")] = (200, pull_request(number, merged=True))
+
+    def task(self, number, merge):
+        date = self.git("show", "-s", "--format=%cI", merge)
+        return f"- [ ] #{number} @user{number} `{date}`\n"
 
     def invoke(self, *args, token=True):
         env = self.env.copy()
@@ -241,6 +250,67 @@ class CliTests(unittest.TestCase):
         self.assertEqual(self.writes(), [
             ("POST", PULLS, {"title": "base from head", "head": "head", "base": "base", "body": expected})
         ])
+
+    def test_octopus_merge_keeps_children_with_their_own_branch(self):
+        left_feature = self.commit(7, self.base)
+        left = self.commit(8, self.base, left_feature)
+        right_feature = self.commit(9, self.base)
+        right = self.commit(10, self.base, right_feature)
+        octopus = self.commit(11, self.base, left, right)
+        self.push_refs({"heads/head": octopus})
+        for number, head in [(5, left_feature), (6, right_feature), (7, left), (8, right)]:
+            self.expose_pr(number, head)
+
+        self.success(self.drive())
+        expected = self.task(7, octopus) + "  " + self.task(5, left)
+        expected += self.task(8, octopus) + "  " + self.task(6, right)
+        self.assertEqual(self.writes()[0][2]["body"], expected)
+
+    def test_nested_octopus_merge_keeps_all_children(self):
+        left = self.commit(7, self.base)
+        right = self.commit(8, self.base)
+        octopus = self.commit(9, self.base, left, right)
+        merge = self.commit(10, self.base, octopus)
+        self.push_refs({"heads/head": merge})
+        for number, head in [(5, left), (6, right), (7, octopus)]:
+            self.expose_pr(number, head)
+
+        self.success(self.drive())
+        expected = self.task(7, merge) + "  " + self.task(5, octopus) + "  " + self.task(6, octopus)
+        self.assertEqual(self.writes()[0][2]["body"], expected)
+
+    def test_pr_merged_into_two_branches_appears_once(self):
+        shared = self.commit(7, self.base)
+        left = self.commit(8, self.base, shared)
+        right = self.commit(9, self.base, shared)
+        first = self.commit(10, self.base, left)
+        second = self.commit(11, first, right)
+        self.push_refs({"heads/head": second})
+        for number, head in [(5, shared), (6, left), (7, right)]:
+            self.expose_pr(number, head)
+
+        self.success(self.drive())
+        body = self.writes()[0][2]["body"]
+        self.assertIn(self.task(6, first), body)
+        self.assertIn(self.task(7, second), body)
+        self.assertEqual(body.count("#5 "), 1, body)
+        self.assertEqual(sum(path == f"{PULLS}/5" for _, path, _, _ in self.api.requests), 1)
+
+        previous_body = "  " + self.task(5, left).replace("[ ]", "[x]")
+        self.api.replies[("GET", PULLS)] = (200, [pull_request(9, "open", body=previous_body)])
+        self.api.requests.clear()
+        self.success(self.drive("--no-fetch"))
+        body = self.writes()[0][2]["body"]
+        self.assertEqual(body.count("#5 "), 1, body)
+        self.assertIn(self.task(5, right).replace("[ ]", "[x]"), body)
+
+    def test_feature_already_reachable_from_base_is_excluded(self):
+        self.push_refs({"heads/base": self.commit(7, self.base, self.child)})
+
+        self.success(self.drive())
+        self.assertEqual(self.writes()[0][2]["body"], self.tasks[3] + self.tasks[1])
+        looked_up = {path for method, path, _, _ in self.api.requests if method == "GET"}
+        self.assertTrue(looked_up.isdisjoint({f"{PULLS}/2", f"{PULLS}/4"}))
 
     def test_ssh_remote_preserves_repository_name_and_accepts_explicit_port(self):
         repository = "project.github.tools"
