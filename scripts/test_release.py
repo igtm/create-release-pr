@@ -73,16 +73,15 @@ class ReleaseTests(unittest.TestCase):
             pending = [pr(old, "release:major"), pr(new, "release:minor")]
             no_release = script("prepare", pull_requests=[pr(new, "documentation")])
             self.assertEqual(no_release.returncode, 0, no_release.stderr)
+            self.assertEqual(no_release.stdout, "")
             self.assertFalse(output.exists())
 
             result = script("prepare", pull_requests=pending)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(output.read_text(), "tag=v0.1.0\n")
+            self.assertEqual(result.stdout, "v0.1.0\n")
             self.assertIn('name = "dependency"\nversion = "0.0.4"', (repo / "Cargo.lock").read_text())
             git("commit", "--quiet", "-am", "Release v0.1.0")
             git("tag", "v0.1.0")
-            output.unlink()
-
             verified = script("verify", "v0.1.0")
             self.assertEqual(verified.returncode, 0, verified.stderr)
             self.assertIn(f"sha={git('rev-parse', 'HEAD')}\n", output.read_text())
@@ -97,7 +96,83 @@ class ReleaseTests(unittest.TestCase):
 
             again = script("prepare", pull_requests=pending)
             self.assertEqual(again.returncode, 0, again.stderr)
+            self.assertEqual(again.stdout, "")
             self.assertFalse(output.exists())
+
+    @unittest.skipUnless(os.name == "posix", "requires Bash and Git hooks")
+    def test_release_replans_after_remote_branch_advances(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            origin = root / "origin.git"
+            checkout = root / "release"
+            incoming = root / "incoming"
+            output = root / "output"
+
+            def run(cwd, *args, env=None):
+                return subprocess.run(
+                    args, cwd=cwd, env=env, check=True, text=True, capture_output=True
+                ).stdout.strip()
+
+            def git(cwd, *args):
+                return run(cwd, "git", "-c", "commit.gpgsign=false", *args)
+
+            git(root, "init", "--bare", "--initial-branch=master", str(origin))
+            git(root, "clone", str(origin), str(checkout))
+            (checkout / "scripts").mkdir()
+            (checkout / "scripts/release.py").write_bytes((ROOT / "scripts/release.py").read_bytes())
+            (checkout / "Cargo.toml").write_text('[package]\nname = "create-release-pr"\nversion = "0.0.4"\n')
+            (checkout / "Cargo.lock").write_text('version = 3\n[[package]]\nname = "create-release-pr"\nversion = "0.0.4"\n')
+            git(checkout, "add", ".")
+            git(checkout, "-c", "user.name=Tests", "-c", "user.email=tests@example.com", "commit", "-m", "Merge labeled PR")
+            merged_sha = git(checkout, "rev-parse", "HEAD")
+            git(checkout, "push", "origin", "HEAD:master")
+            git(root, "clone", str(origin), str(incoming))
+            git(incoming, "-c", "user.name=Tests", "-c", "user.email=tests@example.com", "commit", "--allow-empty", "-m", "Advance master")
+            incoming_sha = git(incoming, "rev-parse", "HEAD")
+
+            fake_gh = root / "gh"
+            fake_gh.write_text(
+                '#!/bin/sh\nset -e\n'
+                'if [ ! -f "$ADVANCED" ]; then\n'
+                '  git -C "$INCOMING" push origin HEAD:master\n'
+                '  touch "$ADVANCED"\n'
+                'fi\n'
+                'printf "%s\\n" "$PR_JSON"\n'
+            )
+            fake_gh.chmod(0o755)
+            env = {
+                **os.environ,
+                "PATH": f'{root}{os.pathsep}{os.environ["PATH"]}',
+                "DEFAULT_BRANCH": "master",
+                "GITHUB_REPOSITORY": "test/repo",
+                "GITHUB_OUTPUT": str(output),
+                "ADVANCED": str(root / "advanced"),
+                "INCOMING": str(incoming),
+                "PR_JSON": json.dumps(pr(merged_sha, "release:patch")),
+            }
+            command = ["bash", str(ROOT / "scripts/prepare-release.sh")]
+            reject_tag = origin / "hooks/update"
+            reject_tag.write_text('#!/bin/sh\ncase "$1" in refs/tags/*) exit 1;; esac\n')
+            reject_tag.chmod(0o755)
+            (root / "advanced").touch()
+            rejected = subprocess.run(command, cwd=checkout, env=env, capture_output=True, text=True)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertFalse(output.exists())
+            self.assertEqual(git(origin, "rev-parse", "master"), merged_sha)
+            self.assertEqual(git(origin, "tag", "--list"), "")
+            reject_tag.unlink()
+            (root / "advanced").unlink()
+            git(checkout, "checkout", "--detach", "origin/master")
+
+            retried = subprocess.run(command, cwd=checkout, env=env, capture_output=True, text=True)
+            self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
+            git(incoming, "fetch", "--tags", "origin")
+            self.assertEqual(output.read_text(), "tag=v0.0.5\n")
+            self.assertEqual(git(incoming, "rev-parse", "v0.0.5^"), incoming_sha)
+            self.assertEqual(
+                git(incoming, "rev-parse", "v0.0.5^{commit}"),
+                git(incoming, "rev-parse", "origin/master"),
+            )
 
 
 if __name__ == "__main__":

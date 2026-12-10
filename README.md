@@ -64,4 +64,6 @@ Leave changes that do not need a release unlabeled. If several labeled PRs are w
 
 The repository's Actions token needs write access to contents, and branch and tag rules must allow the release commit and tag to be pushed. The workflows use `GITHUB_TOKEN` and require no additional secret. Keep new tool versions pinned and verify their official release dates and signatures or checksums before updating them. Use releases that are at least seven days old.
 
-If preparation fails before pushing the tag, rerun **Prepare release** from the default branch. If the tag already exists and publication fails, run **Publish release** from the default branch and enter that tag. It resumes an existing draft or exits if the release is already public.
+If the default branch advances during preparation, the workflow refreshes the branch and replans, up to three push attempts. If preparation still fails, rerun **Prepare release** from the default branch. If the tag already exists and publication fails, run **Publish release** from the default branch and enter that tag. It resumes an existing draft or exits if the release is already public.
+
+See [release push verification](verification/skill/SKILL.md) for the TLA+ model, Lean 4 proof, and Git regression test.

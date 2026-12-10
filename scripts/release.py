@@ -80,7 +80,7 @@ def prepare(pull_requests):
     commits = set(git("rev-list", revision).splitlines())
     bump = release_bump(pull_requests, commits)
     if bump is None:
-        print("No merged PRs since the last version tag require a release.")
+        print("No merged PRs since the last version tag require a release.", file=sys.stderr)
         return
 
     manifest_path = Path("Cargo.toml")
@@ -100,7 +100,7 @@ def prepare(pull_requests):
         raise ValueError("Updated Cargo version does not match the release tag")
     manifest_path.write_text(manifest, encoding="utf-8")
     lock_path.write_text(lockfile, encoding="utf-8")
-    output("tag", tag)
+    print(tag)
 
 
 def verify(tag):
