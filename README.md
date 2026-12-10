@@ -37,3 +37,31 @@ Options:
 # Useful tool for CI
 
 - [igtm/create-release-pr-action](https://github.com/igtm/create-release-pr-action)
+
+## Development checks
+
+Rustup selects the Rust, rustfmt, and Clippy versions from `rust-toolchain.toml`.
+Run the same checks locally as in CI.
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo test --locked --release --all-features
+python3 -B -m unittest discover -s scripts
+```
+
+## Releasing
+
+Create these labels in GitHub once. Apply one to each PR that should trigger a release when merged into the default branch.
+
+| Label | Version bump |
+| --- | --- |
+| `release:major` | Breaking changes |
+| `release:minor` | Backward-compatible features |
+| `release:patch` | Backward-compatible fixes |
+
+Leave changes that do not need a release unlabeled. If several labeled PRs are waiting for release, the highest bump wins. The **Prepare release** workflow updates `Cargo.toml` and `Cargo.lock`, then pushes the version commit and tag together. **Publish release** builds the five platform archives and publishes the GitHub Release once all are ready. Linux archives are built on Ubuntu 22.04.
+
+The repository's Actions token needs write access to contents, and branch and tag rules must allow the release commit and tag to be pushed. The workflows use `GITHUB_TOKEN` and require no additional secret. Keep new tool versions pinned and verify their official release dates and signatures or checksums before updating them. Use releases that are at least seven days old.
+
+If preparation fails before pushing the tag, rerun **Prepare release** from the default branch. If the tag already exists and publication fails, run **Publish release** from the default branch and enter that tag. It resumes an existing draft or exits if the release is already public.

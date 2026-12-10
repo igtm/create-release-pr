@@ -1,16 +1,21 @@
 use clap::Parser;
+use octocrab::models::IssueState;
 use octocrab::{params, Octocrab};
 use once_cell::sync::Lazy;
 use regex::Regex;
+use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::error::Error;
+use std::io;
+use std::path::Path;
 use std::process::Command;
+
+#[cfg(test)]
+mod tests;
 
 static RE_GIT_LS_REMOTE: Lazy<Regex> =
     Lazy::new(|| Regex::new("^(?P<hash>\\w*)\\s*refs/pull/(?P<prid>\\d+)/head$").unwrap());
-static RE_BODY_TASK_LIST_CHECKED: Lazy<Regex> =
-    Lazy::new(|| Regex::new("-\\s\\[x\\]\\s#").unwrap());
 
-/// Simple program to greet a person
+/// Create or update a release pull request.
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
 struct Args {
@@ -57,93 +62,67 @@ async fn main() -> Result<(), Box<dyn Error>> {
         git_fetch_all()
     }
 
-    // Gitub PR
-    let mut ret: Vec<PR> = get_diff_pr(base_str, head_str);
+    let groups = get_diff_pr(Path::new("."), base_str, head_str)?;
 
-    // Github Client
     let github_client = get_github_client();
-
-    for pr in ret.iter_mut() {
-        let res = github_client.pulls(owner_str, repo_str).get(pr.id).await?;
-        if let Some(user) = res.user {
-            pr.username = user.login;
-        }
-        for p in pr.children.iter_mut() {
-            let res = github_client.pulls(owner_str, repo_str).get(p.id).await?;
-            if let Some(user) = res.user {
-                p.username = user.login;
-            }
-        }
-    }
-
-    let mut body = "".to_owned();
-    for pr in ret {
-        body += &format!("- [ ] #{} @{} `{}`\n", pr.id, pr.username, pr.date);
-        for p in pr.children {
-            body += &format!("  - [ ] #{} @{} `{}`\n", p.id, p.username, p.date);
+    let pulls = github_client.pulls(owner_str, repo_str);
+    let mut authors = HashMap::new();
+    for id in groups.iter().flat_map(|group| {
+        std::iter::once(group)
+            .chain(&group.children)
+            .flat_map(|candidate| candidate.ids.iter().copied())
+    }) {
+        if let Entry::Vacant(entry) = authors.entry(id) {
+            let pr = pulls.get(id).await?;
+            let author = is_release_candidate(pr.state, pr.merged_at.is_some())
+                .then(|| pr.user.map_or_else(String::new, |user| user.login));
+            entry.insert(author);
         }
     }
 
-    // List Github PR
-    let list_pr = github_client
-        .pulls(owner_str, repo_str)
+    let existing = pulls
         .list()
-        // Optional Parameters
         .state(params::State::Open)
         .head(format!("{}:{}", owner, head_str))
         .base(base_str)
         .sort(params::pulls::Sort::Created)
         .direction(params::Direction::Descending)
         .per_page(1)
-        // Send the request
         .send()
         .await?
-        .take_items();
+        .take_items()
+        .into_iter()
+        .next();
 
-    let target_id: u64;
-    if !list_pr.is_empty() {
-        target_id = list_pr[0].number;
-        // keep checked task list
-        if let Some(now_body) = &list_pr[0].body {
-            for line in now_body.split('\n') {
-                if RE_BODY_TASK_LIST_CHECKED.is_match(line) {
-                    let unchecked_line = line.replace("- [x] #", "- [ ] #");
-                    body = body.replace(&unchecked_line, line);
-                }
-            }
-        }
-        // Update Github PR
-        github_client
-            .pulls(owner_str, repo_str)
-            .update(list_pr[0].number)
-            .body(body)
-            .send()
-            .await?;
+    let previous_body = existing.as_ref().and_then(|pr| pr.body.as_deref());
+    let body = release_body(&groups, &authors, previous_body);
 
-        if let Some(html_url) = &list_pr[0].html_url {
+    let target_id = if let Some(existing) = existing {
+        pulls.update(existing.number).body(body).send().await?;
+
+        if let Some(html_url) = &existing.html_url {
             println!(
                 "existing PullRequest was successfully updated: {}",
                 html_url.as_str()
             );
         }
+        existing.number
     } else {
-        // Create Github PR
         let title = format!("{} from {}", base_str, head_str);
-        let ret = github_client
-            .pulls(owner_str, repo_str)
+        let created = pulls
             .create(title, head_str, base_str)
             .body(body)
             .send()
             .await?;
 
-        if let Some(html_url) = &ret.html_url {
+        if let Some(html_url) = &created.html_url {
             println!(
                 "new PullRequest was successfully created: {}",
                 html_url.as_str()
             );
         }
-        target_id = ret.number;
-    }
+        created.number
+    };
 
     if args.merge {
         let mut method = params::pulls::MergeMethod::Merge;
@@ -152,12 +131,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         } else if args.merge_squash {
             method = params::pulls::MergeMethod::Squash;
         }
-        github_client
-            .pulls(owner_str, repo_str)
-            .merge(target_id)
-            .method(method)
-            .send()
-            .await?;
+        pulls.merge(target_id).method(method).send().await?;
 
         println!("  and successfully merged ({:?})", method);
     }
@@ -165,140 +139,186 @@ async fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-#[derive(Debug, Clone)]
-struct PR {
-    id: u64,
+struct MergeCandidate {
+    ids: Vec<u64>,
     date: String,
-    username: String,
     hash: String,
-    children: Vec<PR>,
+    children: Vec<MergeCandidate>,
 }
 
-fn get_diff_pr(base: &str, head: &str) -> Vec<PR> {
-    let mut prs: Vec<PR> = Vec::new();
+fn is_release_candidate(state: Option<IssueState>, merged: bool) -> bool {
+    merged || state == Some(IssueState::Open)
+}
 
-    // get feature branch commit hash of merge commits
-    let merges_all = Command::new("git")
-        .arg("log")
-        .arg(format!("origin/{}..origin/{}", base, head))
-        .arg("--merges")
-        .arg("--pretty=format:'%P %cI'")
-        .output()
-        .expect("failed to execute process");
-
-    // get feature branch commit hash of merge commits
-    let merges_first_parent = Command::new("git")
-        .arg("log")
-        .arg(format!("origin/{}..origin/{}", base, head))
-        .arg("--merges")
-        .arg("--pretty=format:'%P %cI'")
-        .arg("--first-parent")
-        .output()
-        .expect("failed to execute process");
-
-    let merges_first_parent_list = std::str::from_utf8(&merges_first_parent.stdout)
-        .unwrap()
-        .split_terminator('\n')
-        .collect::<Vec<&str>>();
-    let merges_all_list = std::str::from_utf8(&merges_all.stdout)
-        .unwrap()
-        .split_terminator('\n')
-        .collect::<Vec<&str>>();
-    for a in merges_all_list {
-        let line_a = a.split_whitespace().collect::<Vec<&str>>();
-        let mut found = false;
-        for b in &merges_first_parent_list {
-            if a == *b {
-                found = true;
-                break;
-            }
-        }
-        if found {
-            prs.push(PR {
-                hash: line_a[1].to_owned(),
-                id: 0,
-                date: line_a[2].to_owned().to_owned().replace('\'', ""),
-                username: "".to_owned(),
-                children: vec![],
-            });
-        } else if !prs.is_empty() {
-            let len = prs.len();
-            prs[len - 1].children.push(PR {
-                hash: line_a[1].to_owned(),
-                id: 0,
-                date: line_a[2].to_owned().to_owned().replace('\'', ""),
-                username: "".to_owned(),
-                children: vec![],
-            });
+fn release_body(
+    groups: &[MergeCandidate],
+    authors: &HashMap<u64, Option<String>>,
+    previous_body: Option<&str>,
+) -> String {
+    let checked: HashSet<_> = previous_body
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim_start();
+            line.strip_prefix("- [x] #")
+                .or_else(|| line.strip_prefix("- [X] #"))
+        })
+        .collect();
+    let mut body = String::new();
+    let mut append_task = |candidate: &MergeCandidate, indent: &str| {
+        // Preserve the previous ref preference among eligible PRs with the same head.
+        let selected = candidate
+            .ids
+            .iter()
+            .rev()
+            .find_map(|id| Some((id, authors.get(id)?.as_deref()?)));
+        let Some((id, author)) = selected else {
+            return false;
+        };
+        let task = format!("{id} @{author} `{}`", candidate.date);
+        let check = if checked.contains(task.as_str()) {
+            'x'
         } else {
-            prs.push(PR {
-                hash: line_a[1].to_owned(),
-                id: 0,
-                date: line_a[2].to_owned().to_owned().replace('\'', ""),
-                username: "".to_owned(),
-                children: vec![],
-            });
+            ' '
+        };
+        body.push_str(&format!("{indent}- [{check}] #{task}\n"));
+        true
+    };
+
+    for group in groups {
+        let indent = if append_task(group, "") { "  " } else { "" };
+        for child in &group.children {
+            append_task(child, indent);
         }
     }
-
-    // get pull requests
-    let ls_remotes = Command::new("git")
-        .arg("ls-remote")
-        .arg("origin")
-        .arg("pull/*/head")
-        .output()
-        .expect("failed to execute process");
-
-    for a in std::str::from_utf8(&ls_remotes.stdout)
-        .unwrap()
-        .split_terminator('\n')
-        .collect::<Vec<&str>>()
-    {
-        let parts = RE_GIT_LS_REMOTE.captures(a).unwrap();
-        for pr in prs.iter_mut() {
-            if parts["hash"] == pr.hash {
-                if get_merge_base(&pr.hash, base).eq(&pr.hash) {
-                    // already merged
-                    break;
-                }
-                pr.id = parts["prid"].parse().unwrap();
-                break;
-            }
-
-            for pr in pr.children.iter_mut() {
-                if parts["hash"] == pr.hash {
-                    if get_merge_base(&pr.hash, base).eq(&pr.hash) {
-                        // already merged
-                        break;
-                    }
-                    pr.id = parts["prid"].parse().unwrap();
-                }
-            }
-        }
-    }
-
-    // filter
-    prs.retain(|x| x.id != 0);
-    for pr in prs.iter_mut() {
-        pr.children.retain(|x| x.id != 0);
-    }
-
-    prs
+    body
 }
 
-fn get_merge_base(feature_hash: &str, base: &str) -> String {
-    // get merge base
-    let merge_base = Command::new("git")
-        .arg("merge-base")
-        .arg(feature_hash)
-        .arg(format!("origin/{}", base))
-        .output()
-        .expect("failed to execute process");
-    let out = std::str::from_utf8(&merge_base.stdout).unwrap();
-    out.strip_suffix("\r\n")
-        .or_else(|| out.strip_suffix('\n'))
-        .unwrap_or(out)
-        .to_owned()
+fn get_diff_pr(repo: &Path, base: &str, head: &str) -> io::Result<Vec<MergeCandidate>> {
+    let base = format!("origin/{base}");
+    let head = format!("origin/{head}");
+    let mut groups = merge_groups(repo, &base, &head)?;
+    let refs = git_output(repo, &["ls-remote", "origin", "pull/*/head"])?;
+    assign_pr_refs(&mut groups, &refs, |hash| is_in_base(repo, hash, &base))?;
+    Ok(groups)
+}
+
+fn merge_groups(repo: &Path, base: &str, head: &str) -> io::Result<Vec<MergeCandidate>> {
+    const FORMAT: &str = "--format=%H %P %cI";
+    let first_parent_merges = git_output(
+        repo,
+        &[
+            "log",
+            "--first-parent",
+            "--merges",
+            FORMAT,
+            &format!("{base}..{head}"),
+            "--",
+        ],
+    )?;
+    first_parent_merges
+        .lines()
+        .map(|line| {
+            let (merge, first_parent, mut group) = parse_merge(line);
+            // The merge introduces commits reachable from it that were absent from its first parent.
+            let children = git_output(
+                repo,
+                &[
+                    "log",
+                    "--topo-order",
+                    "--merges",
+                    FORMAT,
+                    &format!("{first_parent}..{merge}"),
+                    "--not",
+                    base,
+                    "--",
+                ],
+            )?;
+            group.children = children
+                .lines()
+                .skip(1)
+                .map(|line| parse_merge(line).2)
+                .collect();
+            Ok(group)
+        })
+        .collect()
+}
+
+fn parse_merge(line: &str) -> (&str, &str, MergeCandidate) {
+    let mut fields = line.split_whitespace();
+    let merge = fields.next().unwrap();
+    let first_parent = fields.next().unwrap();
+    let merged_head = fields.next().unwrap();
+    (
+        merge,
+        first_parent,
+        MergeCandidate {
+            hash: merged_head.to_owned(),
+            ids: vec![],
+            date: fields.next_back().unwrap().to_owned(),
+            children: vec![],
+        },
+    )
+}
+
+fn assign_pr_refs(
+    groups: &mut [MergeCandidate],
+    refs: &str,
+    mut in_base: impl FnMut(&str) -> io::Result<bool>,
+) -> io::Result<()> {
+    let mut by_hash: HashMap<_, Vec<u64>> = HashMap::new();
+    for parts in refs
+        .lines()
+        .filter_map(|line| RE_GIT_LS_REMOTE.captures(line))
+    {
+        by_hash
+            .entry(parts.name("hash").unwrap().as_str())
+            .or_default()
+            .push(parts["prid"].parse().unwrap());
+    }
+
+    for (hash, ids) in groups.iter_mut().flat_map(|group| {
+        std::iter::once((&group.hash, &mut group.ids)).chain(
+            group
+                .children
+                .iter_mut()
+                .map(|child| (&child.hash, &mut child.ids)),
+        )
+    }) {
+        if let Some(matches) = by_hash.get(hash.as_str()) {
+            if !in_base(hash)? {
+                ids.clone_from(matches);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_in_base(repo: &Path, hash: &str, base: &str) -> io::Result<bool> {
+    let args = ["merge-base", "--is-ancestor", hash, base];
+    let output = Command::new("git").current_dir(repo).args(args).output()?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(git_error(&args, &output.stderr)),
+    }
+}
+
+fn git_output(repo: &Path, args: &[&str]) -> io::Result<String> {
+    let output = Command::new("git").current_dir(repo).args(args).output()?;
+    if !output.status.success() {
+        return Err(git_error(args, &output.stderr));
+    }
+    String::from_utf8(output.stdout)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+fn git_error(args: &[&str], stderr: &[u8]) -> io::Error {
+    io::Error::other(format!(
+        "git {} failed: {}",
+        args.join(" "),
+        String::from_utf8_lossy(stderr).trim()
+    ))
 }
 
 fn get_repo_name() -> (String, String) {
