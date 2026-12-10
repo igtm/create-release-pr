@@ -39,7 +39,7 @@ struct Args {
     #[arg(long, default_value_t = false)]
     merge_rebase: bool,
 
-    /// no remote fetch before executing
+    /// skip fetching origin before executing
     #[arg(long, default_value_t = false)]
     no_fetch: bool,
 }
@@ -51,7 +51,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let origin = git_output(worktree, &["remote", "get-url", "origin"])?;
     let (owner, repo) = parse_github_origin(&origin)?;
     if !args.no_fetch {
-        git_output(worktree, &["fetch", "--all"])?;
+        git_output(worktree, &["fetch", "origin"])?;
     }
 
     let head = args.head.as_str();

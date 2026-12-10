@@ -27,7 +27,7 @@ test "$result" -eq 0
 | CLI behavior | Evidence |
 | --- | --- |
 | Help, version, and required flags | Exit status and output, with no GitHub requests |
-| Create from `--base` and `--head` | Fetched refs, GitHub query, and the posted checklist |
+| Create from `--base` and `--head` | Only origin is fetched, then the GitHub query and checklist are verified |
 | Update using `--no-fetch` | No fetch, the existing PR's PATCH, and checked child moved to the correct level |
 | Merge, squash, or rebase | The merge request body and successful result, or a nonzero exit when the merge fails |
 | Invalid origin, stale refs, missing token, and API failures | Nonzero exit and no later GitHub side effects |

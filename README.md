@@ -29,7 +29,7 @@ Options:
       --merge         merge a pull request
       --merge-squash  merge a pull request with squash
       --merge-rebase  merge a pull request with rebase
-      --no-fetch      no remote fetch before executing
+      --no-fetch      skip fetching origin before executing
   -h, --help          Print help information
   -V, --version       Print version information
 ```

@@ -3,6 +3,7 @@
 import http.server
 import json
 import os
+import shlex
 import socketserver
 import ssl
 import subprocess
@@ -147,7 +148,7 @@ class CliTests(unittest.TestCase):
             'exec git-upload-pack "$FIXTURE_ORIGIN"\n'
         )
         shim.chmod(0o755)
-        self.env["GIT_SSH_COMMAND"] = str(shim)
+        self.env["GIT_SSH_COMMAND"] = shlex.quote(str(shim))
         self.git("init", "-q")
         self.git("init", "--bare", "-q", str(self.origin))
         tree = self.git("write-tree")
@@ -291,6 +292,11 @@ class CliTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("git fetch", result.stderr)
         self.assertEqual(self.api.requests, [])
+
+    def test_unrelated_remote_does_not_block_origin_fetch(self):
+        self.git("remote", "add", "upstream", str(self.work / "missing-upstream"))
+        self.success(self.drive())
+        self.assertEqual(len(self.ssh_log.read_text().splitlines()), 2)
 
     def test_missing_ref_and_missing_token_fail_before_api_access(self):
         self.seed_tracking_refs()
