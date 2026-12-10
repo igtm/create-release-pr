@@ -26,6 +26,7 @@ class GitHubFixture:
     def __init__(self, directory):
         self.directory = directory
         self.requests = []
+        self.connect_hosts = []
         self.replies = {}
 
         self.openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key",
@@ -58,6 +59,8 @@ class GitHubFixture:
                 body = json.dumps(payload).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
+                if status == 302:
+                    self.send_header("Location", payload["location"])
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -67,6 +70,8 @@ class GitHubFixture:
         class Proxy(socketserver.StreamRequestHandler):
             def handle(self):
                 request = self.rfile.readline().split()
+                if request[:1] == [b"CONNECT"]:
+                    fixture.connect_hosts.append(request[1])
                 while self.rfile.readline() not in (b"\r\n", b""):
                     pass
                 if request[:2] != [b"CONNECT", f"{HOST}:443".encode()]:
@@ -137,12 +142,14 @@ class CliTests(unittest.TestCase):
         self.env = {
             **os.environ, **self.api.environment(), "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_CONFIG_NOSYSTEM": "1", "GIT_SSH_VARIANT": "ssh",
+            "GH_TOKEN": "fixture-secondary-token",
             "FIXTURE_ORIGIN": str(self.origin), "SSH_LOG": str(self.ssh_log),
             "FAIL_FETCH": str(self.fail_fetch),
         }
         shim = self.work / "ssh"
         shim.write_text(
             '#!/bin/sh\n'
+            'if [ -n "${GITHUB_TOKEN+x}${GH_TOKEN+x}" ]; then exit 2; fi\n'
             'printf "%s\\n" "$*" >> "$SSH_LOG"\n'
             'if [ -f "$FAIL_FETCH" ]; then rm "$FAIL_FETCH"; exit 1; fi\n'
             'exec git-upload-pack "$FIXTURE_ORIGIN"\n'
@@ -169,6 +176,7 @@ class CliTests(unittest.TestCase):
             for number, sha in [(1, first_merge), (2, nested), (3, self.head)]
         }
         self.api.requests.clear()
+        self.api.connect_hosts.clear()
         self.api.replies = {
             ("GET", f"{PULLS}/1"): (200, pull_request(1, "open")),
             ("GET", f"{PULLS}/2"): (200, pull_request(2, merged=True)),
@@ -411,6 +419,16 @@ class CliTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Branch is blocked", result.stderr)
         self.assertNotIn("successfully merged", result.stdout)
+
+    def test_api_redirect_does_not_contact_another_host(self):
+        self.seed_tracking_refs()
+        self.api.replies[("GET", f"{PULLS}/3")] = (
+            302, {"location": "https://redirect.invalid/sample"},
+        )
+        result = self.drive("--no-fetch", "--merge")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.writes(), [])
+        self.assertEqual(self.api.connect_hosts, [b"api.github.com:443"])
 
 
 if __name__ == "__main__":

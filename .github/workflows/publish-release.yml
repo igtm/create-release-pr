@@ -37,6 +37,11 @@ jobs:
         env:
           RELEASE_TAG: ${{ inputs.tag }}
         run: python3 scripts/release.py verify "$RELEASE_TAG"
+      - name: Verify locked dependency sources and release age
+        shell: bash
+        env:
+          RELEASE_SHA: ${{ steps.tag.outputs.sha }}
+        run: git show "$RELEASE_SHA:Cargo.lock" | python3 -B scripts/check_dependency_age.py -
 
   build:
     needs: verify

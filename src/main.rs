@@ -1,19 +1,20 @@
 use clap::Parser;
 use octocrab::models::IssueState;
 use octocrab::{params, Octocrab};
-use once_cell::sync::Lazy;
 use regex::Regex;
 use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::error::Error;
 use std::io;
 use std::path::Path;
 use std::process::Command;
+use std::sync::LazyLock;
+use std::time::Duration;
 
 #[cfg(test)]
 mod tests;
 
-static RE_GIT_LS_REMOTE: Lazy<Regex> =
-    Lazy::new(|| Regex::new("^(?P<hash>\\w*)\\s*refs/pull/(?P<prid>\\d+)/head$").unwrap());
+static RE_GIT_LS_REMOTE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new("^(?P<hash>\\w*)\\s*refs/pull/(?P<prid>\\d+)/head$").unwrap());
 
 /// Create or update a release pull request.
 #[derive(Parser, Debug)]
@@ -301,7 +302,7 @@ fn assign_pr_refs(
 
 fn is_in_base(repo: &Path, hash: &str, base: &str) -> io::Result<bool> {
     let args = ["merge-base", "--is-ancestor", hash, base];
-    let output = Command::new("git").current_dir(repo).args(args).output()?;
+    let output = git_command(repo).args(args).output()?;
     match output.status.code() {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
@@ -310,7 +311,7 @@ fn is_in_base(repo: &Path, hash: &str, base: &str) -> io::Result<bool> {
 }
 
 fn git_output(repo: &Path, args: &[&str]) -> io::Result<String> {
-    let output = Command::new("git").current_dir(repo).args(args).output()?;
+    let output = git_command(repo).args(args).output()?;
     if !output.status.success() {
         return Err(git_error(args, &output.stderr));
     }
@@ -324,6 +325,15 @@ fn git_error(args: &[&str], stderr: &[u8]) -> io::Error {
         args.join(" "),
         String::from_utf8_lossy(stderr).trim()
     ))
+}
+
+fn git_command(repo: &Path) -> Command {
+    let mut command = Command::new("git");
+    command
+        .current_dir(repo)
+        .env_remove("GITHUB_TOKEN")
+        .env_remove("GH_TOKEN");
+    command
 }
 
 fn parse_github_origin(origin: &str) -> io::Result<(&str, &str)> {
@@ -360,7 +370,15 @@ fn get_github_client() -> Result<Octocrab, Box<dyn Error>> {
         .ok()
         .filter(|token| !token.trim().is_empty())
         .ok_or_else(|| io::Error::other("GITHUB_TOKEN environment variable is required"))?;
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .map_err(|_| io::Error::other("Could not configure the HTTPS crypto provider"))?;
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .build()?;
     Ok(octocrab::OctocrabBuilder::new()
         .personal_token(token)
-        .build()?)
+        .build_with_reqwest(client)?)
 }

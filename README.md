@@ -6,19 +6,28 @@ PullRequest generation tool for Git Flow
 
 # Installation
 
-### curl
+### Install a GitHub release
+
+The installer requires Python 3 and curl. Download and inspect the script before
+running it. For a reproducible script download, replace `master` in the URL with a
+reviewed commit SHA.
 
 ```sh
-sudo curl -sfL https://raw.githubusercontent.com/igtm/create-release-pr/master/install.sh | sudo sh -s -- -b=/usr/local/bin
+curl --proto '=https' --proto-redir '=https' --fail --location \
+  --output install-create-release-pr.sh \
+  https://raw.githubusercontent.com/igtm/create-release-pr/master/install.sh
+mkdir -p "$HOME/.local/bin"
+sh install-create-release-pr.sh -b="$HOME/.local/bin"
 ```
 
-if you want to download old version, pass `-v` argument.
-
-```sh
-sudo curl -sfL https://raw.githubusercontent.com/igtm/create-release-pr/master/install.sh | sudo sh -s -- -b=/usr/local/bin -v=v0.0.2
-```
+Use `-v=v0.0.5` to select a specific release. The installer verifies the archive
+against GitHub's SHA-256 metadata before replacing the executable. Releases
+without a published digest are rejected.
 
 # Usage
+
+Set `GITHUB_TOKEN` to a token with pull request access to the target repository.
+Git fetch uses your configured Git credentials, such as SSH or a credential helper.
 
 ```
 Usage: create-release-pr [OPTIONS] --base <BASE> --head <HEAD>
@@ -45,6 +54,7 @@ Run the same checks locally as in CI.
 
 ```sh
 cargo fmt --all -- --check
+python3 -B scripts/check_dependency_age.py
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --release --all-features
 cargo build --locked --release
@@ -54,6 +64,7 @@ python3 -B -m unittest discover -s scripts
 
 The CLI integration tests use Git, OpenSSL, and a local HTTPS fixture. See the
 [CLI verification guide](verification/cli/SKILL.md) for the covered commands and how to reproduce failures.
+See [the security policy](SECURITY.md) for continuous dependency verification and repository rollout.
 
 ## Releasing
 
