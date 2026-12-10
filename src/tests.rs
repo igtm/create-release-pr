@@ -201,3 +201,28 @@ fn nested_merge_stays_with_the_merge_that_introduced_it() {
     assert!(groups[1].children.is_empty());
     assert!(get_diff_pr(&repo.0, "missing-base", "head").is_err());
 }
+#[test]
+fn github_origin_accepts_clone_url_forms_and_rejects_other_paths() {
+    for origin in [
+        "https://github.com/example/cli.github-tools.git",
+        "http://github.com/example/cli.github-tools",
+        "git@github.com:example/cli.github-tools.git\r\n",
+        "ssh://git@github.com/example/cli.github-tools.git",
+        "ssh://git@github.com:22/example/cli.github-tools.git",
+        "ssh://git@ssh.github.com:443/example/cli.github-tools.git",
+    ] {
+        assert_eq!(
+            parse_github_origin(origin).unwrap(),
+            ("example", "cli.github-tools")
+        );
+    }
+    for origin in [
+        "git@github.com:example",
+        "https://github.com.example.org/example/cli",
+        "https://github.com/example/cli/issues",
+        "https://github.com/example/.git",
+        "https://github.com//cli",
+    ] {
+        assert!(parse_github_origin(origin).is_err(), "{origin}");
+    }
+}

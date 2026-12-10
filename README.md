@@ -47,8 +47,13 @@ Run the same checks locally as in CI.
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --release --all-features
+cargo build --locked --release
+python3 -B -m unittest discover -s tests -v
 python3 -B -m unittest discover -s scripts
 ```
+
+The CLI integration tests use Git, OpenSSL, and a local HTTPS fixture. See the
+[CLI verification guide](verification/cli/SKILL.md) for the covered commands and how to reproduce failures.
 
 ## Releasing
 

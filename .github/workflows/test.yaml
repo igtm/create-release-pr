@@ -18,4 +18,6 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo test --locked --release --all-features
+      - run: cargo build --locked --release
+      - run: python3 -B -m unittest discover -s tests -v
       - run: python3 -B -m unittest discover -s scripts

@@ -47,25 +47,19 @@ struct Args {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let args = Args::parse();
-
-    // Variables
-    let head = args.head;
-    let base = args.base;
-    let (owner, repo) = get_repo_name();
-    let head_str = head.as_str();
-    let base_str = base.as_str();
-    let owner_str = owner.as_str();
-    let repo_str = repo.as_str();
-
-    // fetch remote
+    let worktree = Path::new(".");
+    let origin = git_output(worktree, &["remote", "get-url", "origin"])?;
+    let (owner, repo) = parse_github_origin(&origin)?;
     if !args.no_fetch {
-        git_fetch_all()
+        git_output(worktree, &["fetch", "--all"])?;
     }
 
-    let groups = get_diff_pr(Path::new("."), base_str, head_str)?;
+    let head = args.head.as_str();
+    let base = args.base.as_str();
+    let groups = get_diff_pr(worktree, base, head)?;
 
-    let github_client = get_github_client();
-    let pulls = github_client.pulls(owner_str, repo_str);
+    let github_client = get_github_client()?;
+    let pulls = github_client.pulls(owner, repo);
     let mut authors = HashMap::new();
     for id in groups.iter().flat_map(|group| {
         std::iter::once(group)
@@ -83,8 +77,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let existing = pulls
         .list()
         .state(params::State::Open)
-        .head(format!("{}:{}", owner, head_str))
-        .base(base_str)
+        .head(format!("{owner}:{head}"))
+        .base(base)
         .sort(params::pulls::Sort::Created)
         .direction(params::Direction::Descending)
         .per_page(1)
@@ -108,12 +102,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
         existing.number
     } else {
-        let title = format!("{} from {}", base_str, head_str);
-        let created = pulls
-            .create(title, head_str, base_str)
-            .body(body)
-            .send()
-            .await?;
+        let title = format!("{base} from {head}");
+        let created = pulls.create(title, head, base).body(body).send().await?;
 
         if let Some(html_url) = &created.html_url {
             println!(
@@ -131,7 +121,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
         } else if args.merge_squash {
             method = params::pulls::MergeMethod::Squash;
         }
-        pulls.merge(target_id).method(method).send().await?;
+        let merge = pulls.merge(target_id).method(method).send().await?;
+        if !merge.merged {
+            let reason = merge.message.as_deref().unwrap_or("no reason provided");
+            return Err(io::Error::other(format!(
+                "GitHub did not merge PR #{target_id}: {reason}"
+            ))
+            .into());
+        }
 
         println!("  and successfully merged ({:?})", method);
     }
@@ -321,43 +318,41 @@ fn git_error(args: &[&str], stderr: &[u8]) -> io::Error {
     ))
 }
 
-fn get_repo_name() -> (String, String) {
-    // get feature branch commit hash of merge commits
-    let url = Command::new("git")
-        .arg("remote")
-        .arg("get-url")
-        .arg("origin")
-        .output()
-        .expect("failed to execute process");
-
-    let out = std::str::from_utf8(&url.stdout).unwrap();
-    let s1 = out.split(':').collect::<Vec<&str>>();
-    if s1.len() < 2 {
-        panic!("git remote url is invalid");
-    }
-    let s2 = s1[1].replace("//github.com/", "").replace(".git", "");
-    let names = s2.split('/').collect::<Vec<&str>>();
-    if s2.len() < 2 {
-        panic!("git remote url is invalid");
-    }
-
-    (names[0].to_owned(), names[1].to_owned())
+fn parse_github_origin(origin: &str) -> io::Result<(&str, &str)> {
+    const PREFIXES: [&str; 6] = [
+        "https://github.com/",
+        "http://github.com/",
+        "git@github.com:",
+        "ssh://git@github.com/",
+        "ssh://git@github.com:22/",
+        "ssh://git@ssh.github.com:443/",
+    ];
+    let path = PREFIXES
+        .iter()
+        .find_map(|prefix| origin.trim().strip_prefix(prefix));
+    let names = path.and_then(|path| {
+        let path = path.strip_suffix('/').unwrap_or(path);
+        path.strip_suffix(".git").unwrap_or(path).split_once('/')
+    });
+    let valid = |name: &str| {
+        !name.is_empty()
+            && name != "."
+            && name != ".."
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+    };
+    names
+        .filter(|(owner, repo)| valid(owner) && valid(repo))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid GitHub origin URL"))
 }
 
-fn git_fetch_all() {
-    // fetch remote
-    Command::new("git")
-        .arg("fetch")
-        .arg("--all")
-        .output()
-        .expect("failed to execute process");
-}
-
-fn get_github_client() -> Octocrab {
-    let token = std::env::var("GITHUB_TOKEN").expect("GITHUB_TOKEN env variable is required");
-
-    octocrab::OctocrabBuilder::new()
+fn get_github_client() -> Result<Octocrab, Box<dyn Error>> {
+    let token = std::env::var("GITHUB_TOKEN")
+        .ok()
+        .filter(|token| !token.trim().is_empty())
+        .ok_or_else(|| io::Error::other("GITHUB_TOKEN environment variable is required"))?;
+    Ok(octocrab::OctocrabBuilder::new()
         .personal_token(token)
-        .build()
-        .unwrap()
+        .build()?)
 }
