@@ -20,7 +20,10 @@ mkdir -p "$HOME/.local/bin"
 sh install-create-release-pr.sh -b="$HOME/.local/bin"
 ```
 
-Use `-v=v0.0.5` to select a specific release. The installer verifies the archive
+If `GH_TOKEN` or `GITHUB_TOKEN` is set, the installer sends it (`GH_TOKEN` first) to the GitHub
+API release lookup only, to avoid the low unauthenticated rate limit on shared
+CI runners. If GitHub rejects the token, it retries without one. Use
+`-v=v0.0.6` to select a specific release. The installer verifies the archive
 against GitHub's SHA-256 metadata before replacing the executable. Releases
 without a published digest are rejected.
 

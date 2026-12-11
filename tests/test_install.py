@@ -35,8 +35,14 @@ class InstallerTests(unittest.TestCase):
         curl.write_text(
             '#!/bin/sh\n'
             'set -eu\n'
+            'all="$*"\n'
+            'case "$all" in *Bearer*|*fixture-token*) echo "token in argv" >> "$CALLS.auth"; exit 4;; esac\n'
             'while [ "$1" != "--output" ]; do shift; done\n'
             'printf "%s\\n" "$3" >> "$CALLS"\n'
+            'case "$all" in *"--header @-"*)\n'
+            '  case "$3" in https://api.github.com/*) cat >> "$CALLS.auth";; *) exit 5;; esac\n'
+            '  if [ -n "${REJECT_TOKEN:-}" ]; then exit 22; fi;;\n'
+            'esac\n'
             'case "$3" in\n'
             '  https://api.github.com/repos/igtm/create-release-pr/releases/*) cp "$METADATA" "$2";;\n'
             '  https://github.com/igtm/create-release-pr/releases/download/*) cp "$ARCHIVE" "$2";;\n'
@@ -45,7 +51,7 @@ class InstallerTests(unittest.TestCase):
         )
         curl.chmod(0o755)
         self.env = {
-            **os.environ,
+            **{name: value for name, value in os.environ.items() if name not in ("GITHUB_TOKEN", "GH_TOKEN")},
             "PATH": f'{mocked}{os.pathsep}{os.environ["PATH"]}',
             "CALLS": str(self.calls),
             "METADATA": str(self.metadata),
@@ -102,6 +108,40 @@ class InstallerTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("No SHA-256 digest", result.stderr)
         self.assertEqual(len(self.calls.read_text().splitlines()), 1)
+
+    def test_token_authenticates_only_the_api_request_through_stdin(self):
+        self.fixture()
+        self.env["GITHUB_TOKEN"] = "fixture-token"
+        result = self.install("-v", VERSION)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / "calls.log.auth").read_text(), "Authorization: Bearer fixture-token\n")
+
+    def test_gh_token_wins_and_whitespace_values_are_ignored(self):
+        self.fixture()
+        self.env.update(GH_TOKEN="gh-value", GITHUB_TOKEN="github-value")
+        self.assertEqual(self.install("-v", VERSION).returncode, 0)
+        self.assertEqual((self.root / "calls.log.auth").read_text(), "Authorization: Bearer gh-value\n")
+        (self.root / "calls.log.auth").unlink()
+        self.env.update(GH_TOKEN="two\nlines", GITHUB_TOKEN="has space")
+        self.assertEqual(self.install("-v", VERSION).returncode, 0)
+        self.assertFalse((self.root / "calls.log.auth").exists())
+
+    def test_rejected_token_falls_back_to_anonymous_lookup(self):
+        self.fixture()
+        self.env.update(GITHUB_TOKEN="stale-value", REJECT_TOKEN="1")
+        result = self.install("-v", VERSION)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("retrying without it", result.stderr)
+        self.assertEqual(self.binary.read_bytes(), b"replacement binary")
+        self.assertEqual(self.calls.read_text().count("api.github.com"), 2)
+
+    def test_no_token_sends_no_authorization(self):
+        self.fixture()
+        self.env.pop("GITHUB_TOKEN", None)
+        self.env.pop("GH_TOKEN", None)
+        result = self.install("-v", VERSION)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.root / "calls.log.auth").exists())
 
     def test_invalid_tag_is_rejected_before_download(self):
         result = self.install("-v", "master")
