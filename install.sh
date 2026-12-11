@@ -30,14 +30,27 @@ def target():
     return f"{arch}-{os_target}", BINARY + (".exe" if system == "Windows" else "")
 
 
-def download(url, destination):
+def api_token():
+    # Unauthenticated API calls share a small per-IP limit, which busy CI runners exhaust.
+    # GH_TOKEN wins, as in the GitHub CLI. A value with inner whitespace is not a token.
+    for name in ("GH_TOKEN", "GITHUB_TOKEN"):
+        token = os.environ.get(name, "").strip()
+        if token and not any(character.isspace() for character in token):
+            return token
+    return None
+
+
+def download(url, destination, token=None):
+    # The token goes to curl on stdin, so it never appears in the process list.
+    header = ["--header", "@-"] if token else []
     subprocess.run(
         [
             "curl", "--disable", "--fail", "--silent", "--show-error", "--location",
             "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "10",
-            "--max-time", "120", "--max-filesize", str(MAX_BYTES),
+            "--max-time", "120", "--max-filesize", str(MAX_BYTES), *header,
             "--output", str(destination), url,
         ],
+        input=f"Authorization: Bearer {token}\n".encode() if token else None,
         check=True,
     )
 
@@ -86,7 +99,16 @@ def main():
         workspace = Path(temporary)
         metadata = workspace / "release.json"
         query = f"tags/{args.version}" if args.version else "latest"
-        download(f"https://api.github.com/repos/{REPO}/releases/{query}", metadata)
+        api = f"https://api.github.com/repos/{REPO}/releases/{query}"
+        token = api_token()
+        try:
+            download(api, metadata, token)
+        except subprocess.CalledProcessError:
+            if not token:
+                raise
+            # A stale token, or one for another GitHub host, must not break installs that work anonymously.
+            print(f"{BINARY}: GitHub rejected the token in GH_TOKEN or GITHUB_TOKEN; retrying without it", file=sys.stderr)
+            download(api, metadata)
         release = json.loads(metadata.read_text(encoding="utf-8"))
         tag = release.get("tag_name")
         if release.get("draft") or release.get("prerelease") or not isinstance(tag, str) or not VERSION.fullmatch(tag):
