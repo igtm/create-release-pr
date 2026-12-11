@@ -6,7 +6,7 @@ use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::error::Error;
 use std::io;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, ExitCode};
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -32,12 +32,17 @@ struct Args {
     #[arg(long, default_value_t = false)]
     merge: bool,
 
-    /// merge a pull request with squash
-    #[arg(long, default_value_t = false)]
+    /// merge a pull request with squash (requires --merge)
+    #[arg(
+        long,
+        default_value_t = false,
+        requires = "merge",
+        conflicts_with = "merge_rebase"
+    )]
     merge_squash: bool,
 
-    /// merge a pull request with rebase
-    #[arg(long, default_value_t = false)]
+    /// merge a pull request with rebase (requires --merge)
+    #[arg(long, default_value_t = false, requires = "merge")]
     merge_rebase: bool,
 
     /// skip fetching origin before executing
@@ -46,11 +51,37 @@ struct Args {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
+async fn main() -> ExitCode {
     let args = Args::parse();
+    match run(args).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {}", error_chain(error.as_ref()));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Show each cause once, without the backtraces that the Debug format would print.
+fn error_chain(error: &(dyn Error + 'static)) -> String {
+    let mut message = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if !message.contains(&text) {
+            message.push_str(": ");
+            message.push_str(&text);
+        }
+        source = cause.source();
+    }
+    message
+}
+
+async fn run(args: Args) -> Result<(), Box<dyn Error>> {
     let worktree = Path::new(".");
     let origin = git_output(worktree, &["remote", "get-url", "origin"])?;
     let (owner, repo) = parse_github_origin(&origin)?;
+    ensure_full_history(worktree)?;
     if !args.no_fetch {
         git_output(worktree, &["fetch", "origin"])?;
     }
@@ -308,6 +339,17 @@ fn is_in_base(repo: &Path, hash: &str, base: &str) -> io::Result<bool> {
         Some(1) => Ok(false),
         _ => Err(git_error(&args, &output.stderr)),
     }
+}
+
+/// A shallow clone hides merges and ancestry, which would silently empty the release body.
+fn ensure_full_history(repo: &Path) -> io::Result<()> {
+    if git_output(repo, &["rev-parse", "--is-shallow-repository"])?.trim() == "true" {
+        return Err(io::Error::other(
+            "the repository is a shallow clone, so merged PRs cannot be listed reliably; \
+             run `git fetch --unshallow origin` or set `fetch-depth: 0` in actions/checkout",
+        ));
+    }
+    Ok(())
 }
 
 fn git_output(repo: &Path, args: &[&str]) -> io::Result<String> {

@@ -1,8 +1,12 @@
 name: Prepare release
 
+# A merged PR arrives as a push to the default branch. The push trigger runs only
+# code already on that branch and, unlike pull_request_target, carries no PR context.
+# The release is a tag on the pushed commit, created through the API with
+# GITHUB_TOKEN: no commit is pushed, and the tag starts no new workflow run.
 on:
-  pull_request_target:
-    types: [closed]
+  push:
+    branches: [master]
   workflow_dispatch:
 
 permissions: {}
@@ -13,12 +17,9 @@ concurrency:
 
 jobs:
   prepare:
-    if: >-
-      (github.event_name == 'pull_request_target' && github.event.pull_request.merged &&
-       github.event.pull_request.base.ref == github.event.repository.default_branch) ||
-      (github.event_name == 'workflow_dispatch' &&
-       github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: write
       pull-requests: read
@@ -30,7 +31,8 @@ jobs:
         with:
           ref: refs/heads/${{ github.event.repository.default_branch }}
           fetch-depth: 0
-      - name: Prepare and push the release
+          persist-credentials: false
+      - name: Plan the release and create its tag
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
@@ -42,6 +44,8 @@ jobs:
     if: needs.prepare.outputs.tag != ''
     permissions:
       contents: write
-    uses: ./.github/workflows/publish-release.yml
+      id-token: write
+      attestations: write
+    uses: $/.github/workflows/publish-release.yml
     with:
       tag: ${{ needs.prepare.outputs.tag }}

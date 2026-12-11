@@ -31,6 +31,24 @@ expire at December 14, 2026 at 03:08:16 UTC, after the seven-day minimum.
 Update the lock to the eligible fixed version, rerun the checks, and remove
 the exceptions once the upgrade is verified.
 
+## Release provenance
+
+Each release archive has a GitHub build provenance attestation. Check one with
+`gh attestation verify <archive> --repo igtm/create-release-pr` before installing
+it by hand.
+
+## Workflow hardening
+
+Every workflow starts from `permissions: {}` or `contents: read`, and each job
+adds only what it uses. Only the attest job uses an OIDC token; the caller in
+`prepare-release.yml` grants it because a reusable workflow cannot exceed its
+caller's permissions. Actions
+are pinned to commit SHAs, checkouts do not persist credentials, and the release
+job pushes nothing with Git: it creates the version tag through the API.
+CI lints the workflows with pinned actionlint and zizmor
+(`scripts/lint_workflows.sh`) and model-checks the release specifications
+(`scripts/check_models.sh`).
+
 ## GitHub repository rollout
 
 Repository administrators control these settings separately from PR contents:
@@ -40,11 +58,16 @@ Repository administrators control these settings separately from PR contents:
 - Enable Secret Scanning, Push Protection, and private vulnerability reporting.
 - Enable immutable releases for future artifacts and tags. The installer
   checks the published SHA-256 before replacing a local executable.
-- Protect the default branch with PR review and the test and dependency audit
-  checks. Configure and test the release automation's narrowly scoped ability
-  to push its version commit and tag before enforcing a rule that blocks those
-  operations. A release prepared with a rejected atomic push leaves neither
-  the branch update nor the tag applied.
+- Under Actions settings, allow only GitHub-owned actions and require actions
+  to be pinned to a full-length commit SHA. Set the default workflow
+  permissions to read repository contents only, and do not let Actions create
+  or approve pull requests.
+- Require approval to run workflows for all outside collaborators.
+- Protect the default branch with PR review and the test (`test`,
+  `workflows`, `models`) and dependency audit checks. Required signed commits
+  are compatible with the release automation: it pushes no commit and creates
+  only a `v*` tag through the API. A tag ruleset must let GitHub Actions create
+  `v*` tags.
 
 Use a least-privilege token for the CLI. Git child processes run without
 `GITHUB_TOKEN` or `GH_TOKEN` and use their own configured credentials.

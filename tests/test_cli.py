@@ -363,6 +363,25 @@ class CliTests(unittest.TestCase):
                 self.assertEqual([request[0] for request in writes], ["POST", "PUT"])
                 self.assertEqual(writes[1][1:], (path, {"merge_method": method}))
 
+    def test_merge_method_without_merge_is_a_usage_error(self):
+        self.seed_tracking_refs()
+        for flags in [("--merge-squash",), ("--merge-rebase",), ("--merge", "--merge-squash", "--merge-rebase")]:
+            with self.subTest(flags=flags):
+                result = self.drive("--no-fetch", *flags)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertEqual(self.api.requests, [])
+
+    def test_shallow_clone_fails_before_fetch_or_api_access(self):
+        self.seed_tracking_refs()
+        # Git records the cut-off commits of a shallow clone here, as `git fetch --depth` does.
+        (self.work / ".git/shallow").write_text(self.base + "\n")
+        self.assertEqual(self.git("rev-parse", "--is-shallow-repository"), "true")
+        result = self.drive()
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("fetch-depth: 0", result.stderr)
+        self.assertFalse(self.ssh_log.exists())
+        self.assertEqual(self.api.requests, [])
+
     def test_fetch_failure_does_not_use_stale_refs(self):
         self.seed_tracking_refs()
         self.fail_fetch.touch()
